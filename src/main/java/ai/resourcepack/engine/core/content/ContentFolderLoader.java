@@ -25,7 +25,9 @@ import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -1080,27 +1082,83 @@ public final class ContentFolderLoader {
         if (isToml(file)) {
             return readToml(file, origin, diagnostics);
         }
+        Object document;
         try (Reader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
             // SafeConstructor on purpose: content files come from strangers on
             // the internet as often as from the server owner, and the default
             // constructor instantiates arbitrary classes named in the document.
             Yaml yaml = new Yaml(new SafeConstructor(new LoaderOptions()));
-            Object document = yaml.load(reader);
-            if (document == null) {
-                return Optional.of(DefinitionNode.empty());
-            }
-            if (!(document instanceof Map)) {
-                diagnostics.add(Diagnostic.error(origin, "Expected a map of definitions at the top level."));
-                return Optional.empty();
-            }
-            return Optional.of(DefinitionNode.of((Map<?, ?>) document));
-        } catch (YAMLException e) {
+            document = yaml.load(reader);
+        } catch (YAMLException | IllegalArgumentException | ClassCastException e) {
+            // Not only YAMLException: SnakeYAML's own tags throw whatever their
+            // value fails with. !!binary that is not Base64 and !!int that is
+            // not a number throw IllegalArgumentException, and !!set, !!omap
+            // or !!pairs on a scalar throw ClassCastException.
             diagnostics.add(Diagnostic.error(origin, "Could not be parsed as YAML. " + firstLine(e)));
             return Optional.empty();
         } catch (IOException e) {
             diagnostics.add(Diagnostic.error(origin, "Could not be read. " + firstLine(e)));
             return Optional.empty();
         }
+        if (document == null) {
+            return Optional.of(DefinitionNode.empty());
+        }
+        if (!(document instanceof Map)) {
+            diagnostics.add(Diagnostic.error(origin, "Expected a map of definitions at the top level."));
+            return Optional.empty();
+        }
+        if (!withinAnchorBudget(document)) {
+            diagnostics.add(Diagnostic.error(origin, "Uses a YAML anchor (&name) inside itself, or anchors"
+                    + " that repeat into more than " + MAX_VALUES + " values, so it was not read."));
+            return Optional.empty();
+        }
+        return Optional.of(DefinitionNode.of((Map<?, ?>) document));
+    }
+
+    /**
+     * How many values a YAML file may come to once its aliases are followed.
+     * SnakeYAML reads at most three million characters and a value takes at
+     * least two of them, so no file without aliases can reach this.
+     */
+    static final int MAX_VALUES = 2_000_000;
+    /** How deep a YAML file may nest once its aliases are followed; SnakeYAML stops a file itself at 50. */
+    static final int MAX_DEPTH = 256;
+
+    /**
+     * Whether {@code document} stays within {@link #MAX_VALUES} values and
+     * {@link #MAX_DEPTH} levels once its aliases are followed.
+     *
+     * <p>SnakeYAML hands an alias back as the very object its anchor made, so
+     * {@code a: &r [*r]} parses to a list that contains itself, and every walk
+     * over content after this one (CraftEngine's version keys, templates,
+     * every translator) recursed until {@code StackOverflowError}, which
+     * escaped the loader. Its alias limit of 50 bounds a file's aliases but
+     * not what they come to: five aliases a level, ten levels deep, is ten
+     * million values, which a CraftEngine pack then copied whole. Both are
+     * refused here, by counting without copying.
+     */
+    static boolean withinAnchorBudget(Object document) {
+        ArrayDeque<Object[]> pending = new ArrayDeque<>();
+        pending.push(new Object[] {document, 0});
+        long values = 0;
+        while (!pending.isEmpty()) {
+            Object[] next = pending.pop();
+            int depth = (Integer) next[1];
+            if (++values > MAX_VALUES || depth > MAX_DEPTH) {
+                return false;
+            }
+            if (next[0] instanceof Map<?, ?> map) {
+                for (Map.Entry<?, ?> entry : map.entrySet()) {
+                    pending.push(new Object[] {entry.getKey(), depth + 1});
+                    pending.push(new Object[] {entry.getValue(), depth + 1});
+                }
+            } else if (next[0] instanceof Collection<?> collection) {
+                for (Object element : collection) {
+                    pending.push(new Object[] {element, depth + 1});
+                }
+            }
+        }
+        return true;
     }
 
     /**
