@@ -18,6 +18,11 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.net.InetAddress;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -270,5 +275,95 @@ class PackHostTest {
         assertEquals(2, PackHost.addressProblems("http://127.0.0.1:8181", 25570).size());
         assertEquals(1, PackHost.addressProblems("http://play.example.com:8181", 25570).size());
         assertEquals(1, PackHost.addressProblems("play.example.com:8181", 8181).size());
+    }
+
+    @Test
+    void aBlankRequestIsABadRequest() throws Exception {
+        // A head that is only its blank line split into no lines at all, and
+        // the worker threw ArrayIndexOutOfBounds: no answer, and a stack trace
+        // in the server log for every such connection from anyone.
+        startedWith(new PackHost.Limits(2, 8, 10, 5000, 3000, 3000, 5000, false));
+        for (String head : new String[] {"\r\n\r\n", "\n\n", "\r\n\n", "\n\r\n"}) {
+            try (Socket socket = new Socket("localhost", port)) {
+                socket.getOutputStream().write(head.getBytes(StandardCharsets.ISO_8859_1));
+                String answer = readAll(socket);
+                assertTrue(answer.startsWith("HTTP/1.1 400"), () -> "for " + head.replace("\r", "\\r")
+                        .replace("\n", "\\n") + ": " + answer);
+            }
+        }
+    }
+
+    @Test
+    void everyRequestHeadIsAnswered() throws Exception {
+        // Seeded: request heads put together from the pieces a client, a
+        // scanner or a broken proxy sends. Whatever arrives, the connection
+        // gets a status line back, never silence from a worker that threw.
+        PackHost host = startedWith(new PackHost.Limits(4, 64, 64, 5000, 2000, 2000, 5000, false));
+        BuiltPack pack = pack("lobby", "abc", "ZIPBYTES");
+        host.register(pack);
+        String[] lines = {"", " ", "GET " + PackHost.pathFor(pack) + " HTTP/1.1", "GET / HTTP/1.1", "HEAD / HTTP/1.0",
+                "POST /x HTTP/1.1", "GET  / HTTP/1.1", "GET %zz HTTP/1.1", "GET http://a/b?c HTTP/1.1", "GET",
+                "Host: x", "Content-Length: 3", "Content-Length: -1", "Content-Length: 99999999999999999999",
+                "content-length:4", ":", "X", "\t"};
+        String[] ends = {"\r\n", "\n"};
+        Random random = new Random(0x7E57);
+        int cases = Integer.getInteger("rpengine.propertyCases", 20_000) / 100;
+        for (int n = 0; n < cases; n++) {
+            StringBuilder head = new StringBuilder();
+            int count = random.nextInt(4);
+            for (int i = 0; i < count; i++) {
+                head.append(lines[random.nextInt(lines.length)]).append(ends[random.nextInt(ends.length)]);
+            }
+            head.append(ends[random.nextInt(ends.length)]);
+            try (Socket socket = new Socket("localhost", port)) {
+                // Enough body for any Content-Length in the pool: one that is
+                // never sent is a client hanging up, which is not answered.
+                socket.getOutputStream().write((head + "BODY").getBytes(StandardCharsets.ISO_8859_1));
+                socket.shutdownOutput();
+                String answer = readAll(socket);
+                String shown = head.toString().replace("\r", "\\r").replace("\n", "\\n");
+                assertTrue(answer.startsWith("HTTP/1.1 "), () -> "no answer to " + shown);
+            }
+        }
+    }
+
+    @Test
+    void anAddressNeverHoldsMoreThanItsLimitWhileOthersLetGo() throws Exception {
+        // claim() found the address's counter, then a finishing connection
+        // dropped that counter from the map at zero, then claim() counted on
+        // the orphan. The next claim made a fresh counter, so the address
+        // held two of its one connection, and the limit leaked a little more
+        // every time the accept thread and a worker met like that.
+        host = new PackHost("http://localhost", new PackHost.Limits(2, 8, 1, 5000, 3000, 3000, 5000, false));
+        InetAddress address = InetAddress.getByName("192.0.2.7");
+        AtomicInteger held = new AtomicInteger();
+        AtomicBoolean over = new AtomicBoolean();
+        int rounds = Integer.getInteger("rpengine.propertyCases", 20_000) * 10;
+        CountDownLatch start = new CountDownLatch(1);
+        Runnable churn = () -> {
+            try {
+                start.await();
+            } catch (InterruptedException e) {
+                return;
+            }
+            for (int i = 0; i < rounds && !over.get(); i++) {
+                if (host.claim(address)) {
+                    if (held.incrementAndGet() > 1) {
+                        over.set(true);
+                    }
+                    held.decrementAndGet();
+                    host.release(address);
+                }
+            }
+        };
+        Thread a = new Thread(churn);
+        Thread b = new Thread(churn);
+        a.start();
+        b.start();
+        start.countDown();
+        a.join();
+        b.join();
+        assertFalse(over.get(), "two connections held at once on a limit of one");
+        assertTrue(host.claim(address), "the slot was given back");
     }
 }

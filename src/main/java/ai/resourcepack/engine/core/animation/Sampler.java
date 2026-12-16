@@ -58,24 +58,30 @@ public final class Sampler {
             return fallback;
         }
         Keyframe first = track.get(0);
-        if (first.value == null) {
+        if (!usable(first)) {
             return fallback;
         }
         if (time <= first.time) {
             return first.value;
         }
         Keyframe last = track.get(track.size() - 1);
+        if (last == null) {
+            return fallback;
+        }
         if (time >= last.time) {
-            return last.value;
+            return usable(last) ? last.value : fallback;
         }
 
         for (int i = 1; i < track.size(); i++) {
             Keyframe b = track.get(i);
+            if (b == null) {
+                return fallback;
+            }
             if (time > b.time) {
                 continue;
             }
             Keyframe a = track.get(i - 1);
-            if (a.value == null || b.value == null) {
+            if (!usable(a) || !usable(b)) {
                 return fallback;
             }
             if ("step".equals(a.interpolation)) {
@@ -87,8 +93,10 @@ public final class Sampler {
             float t = span > 0 ? (float) ((time - a.time) / span) : 1f;
 
             if ("smooth".equals(a.interpolation) || "smooth".equals(b.interpolation)) {
-                Keyframe p0 = i >= 2 ? track.get(i - 2) : a;
-                Keyframe p3 = i + 1 < track.size() ? track.get(i + 1) : b;
+                // A malformed neighbour is treated like the edge of the track:
+                // the segment's own end stands in for it.
+                Keyframe p0 = i >= 2 && usable(track.get(i - 2)) ? track.get(i - 2) : a;
+                Keyframe p3 = i + 1 < track.size() && usable(track.get(i + 1)) ? track.get(i + 1) : b;
                 float[] out = new float[3];
                 for (int axis = 0; axis < 3; axis++) {
                     out[axis] = catmullRom(p0.value[axis], a.value[axis],
@@ -103,7 +111,16 @@ public final class Sampler {
             }
             return out;
         }
-        return last.value;
+        return usable(last) ? last.value : fallback;
+    }
+
+    /**
+     * Whether a key can be read: tracks come from JSON through Gson, so an
+     * entry can be {@code null}, have no value, or have fewer than three axes.
+     * Any of those reads as the rest pose rather than throwing on every tick.
+     */
+    private static boolean usable(Keyframe key) {
+        return key != null && key.value != null && key.value.length >= 3;
     }
 
     private static float catmullRom(float p0, float p1, float p2, float p3, float t) {

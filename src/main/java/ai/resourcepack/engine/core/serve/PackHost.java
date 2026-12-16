@@ -696,17 +696,33 @@ public final class PackHost {
         }
     }
 
-    /** Takes one of an address's connections, or says it has none left. */
-    private boolean claim(InetAddress address) {
-        AtomicInteger count = perAddress.computeIfAbsent(address, a -> new AtomicInteger());
-        if (count.incrementAndGet() > limits.perAddress()) {
-            release(address);
-            return false;
-        }
-        return true;
+    /**
+     * Takes one of an address's connections, or says it has none left.
+     *
+     * <p>One step under the map's lock, like {@link #release}. Finding the
+     * counter and then counting on it were two: a worker letting go of the
+     * address's last connection in between dropped the counter from the map,
+     * this counted on the orphan, and the next claim started a fresh one, so
+     * the address held more than its limit.
+     */
+    boolean claim(InetAddress address) {
+        boolean[] taken = {false};
+        perAddress.compute(address, (a, count) -> {
+            int held = count == null ? 0 : count.get();
+            if (held >= limits.perAddress()) {
+                return count;
+            }
+            taken[0] = true;
+            if (count == null) {
+                return new AtomicInteger(1);
+            }
+            count.incrementAndGet();
+            return count;
+        });
+        return taken[0];
     }
 
-    private void release(InetAddress address) {
+    void release(InetAddress address) {
         perAddress.computeIfPresent(address, (a, count) -> count.decrementAndGet() <= 0 ? null : count);
     }
 
@@ -858,6 +874,10 @@ public final class PackHost {
                 }
             }
             String[] lines = head.toString(StandardCharsets.ISO_8859_1).split("\r?\n");
+            // A head that is only its blank line splits into no lines at all.
+            if (lines.length == 0) {
+                return null;
+            }
             String[] requestLine = lines[0].split(" ");
             if (requestLine.length != 3 || !requestLine[2].startsWith("HTTP/")) {
                 return null;
