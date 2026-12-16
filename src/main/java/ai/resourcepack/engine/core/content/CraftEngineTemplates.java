@@ -261,7 +261,13 @@ final class CraftEngineTemplates {
                     int current = state[0];
                     if (++state[1] >= interval) {
                         state[1] = 0;
-                        state[0] = Math.min(to, state[0] + step);
+                        // Saturates at an int's range rather than wrapping, as
+                        // every other number here does: number() and an int
+                        // expression clamp through Java's cast, and the count
+                        // already stops at to. A huge step used to wrap past
+                        // Integer.MAX_VALUE to a large negative number.
+                        long next = (long) state[0] + step;
+                        state[0] = (int) Math.max(Integer.MIN_VALUE, Math.min(to, next));
                     }
                     return String.valueOf(current);
                 };
@@ -274,8 +280,10 @@ final class CraftEngineTemplates {
                 try {
                     result = new Arithmetic(String.valueOf(expression)).evaluate();
                 } catch (RuntimeException e) {
-                    throw new Failure("has an expression argument (" + expression
-                            + ") that is not plain arithmetic, which is all RP Engine evaluates");
+                    String reason = e instanceof Arithmetic.Rejected rejected ? rejected.getMessage()
+                            : "is not plain arithmetic, which is all RP Engine evaluates";
+                    throw new Failure("has an expression argument (" + shorten(String.valueOf(expression))
+                            + ") that " + reason);
                 }
                 switch (valueType) {
                     case "int":
@@ -285,7 +293,9 @@ final class CraftEngineTemplates {
                     case "long":
                         return constant((long) result);
                     case "float":
-                        return constant((float) result);
+                        // Saturates as the int types do; the cast alone turns a
+                        // double past float's range into Infinity.
+                        return constant((float) Math.max(-Float.MAX_VALUE, Math.min(Float.MAX_VALUE, result)));
                     case "boolean":
                         return constant(result != 0);
                     default:
@@ -310,6 +320,11 @@ final class CraftEngineTemplates {
         }
     }
 
+    /** {@code text}, cut short for a message: an expression can be as long as its file. */
+    private static String shorten(String text) {
+        return text.length() <= 80 ? text : text.substring(0, 77) + "...";
+    }
+
     private static Supplier<Object> constant(Object value) {
         return () -> value;
     }
@@ -322,6 +337,19 @@ final class CraftEngineTemplates {
      * else becomes a string.
      */
     static Object substitute(String text, Map<String, Supplier<Object>> arguments) {
+        return substitute(text, arguments, 0);
+    }
+
+    /**
+     * How deep a default may hold placeholders whose defaults hold more:
+     * {@code ${a:-${b:-...}}}. Each level is a few frames and a scan of the
+     * rest of the text, so thousands of them in one long line ended in a
+     * {@code StackOverflowError} (or a regex compiling on what stack was
+     * left), neither of which the loader catches.
+     */
+    static final int MAX_DEFAULT_DEPTH = 64;
+
+    private static Object substitute(String text, Map<String, Supplier<Object>> arguments, int depth) {
         if (text == null || text.indexOf('$') < 0) {
             return text;
         }
@@ -345,7 +373,7 @@ final class CraftEngineTemplates {
                     parts.add(literal.toString());
                     literal.setLength(0);
                 }
-                parts.add(new Object[] {resolve(text.substring(i + 2, end), arguments)});
+                parts.add(new Object[] {resolve(text.substring(i + 2, end), arguments, depth)});
                 i = end + 1;
                 continue;
             }
@@ -384,7 +412,7 @@ final class CraftEngineTemplates {
         return -1;
     }
 
-    private static Object resolve(String inside, Map<String, Supplier<Object>> arguments) {
+    private static Object resolve(String inside, Map<String, Supplier<Object>> arguments, int depth) {
         String name = inside;
         String fallback = null;
         int separator = indexOutsideBraces(inside, ":-");
@@ -404,7 +432,10 @@ final class CraftEngineTemplates {
         if (arguments.containsKey(name)) {
             value = arguments.get(name).get();
         } else if (fallback != null) {
-            value = literal(unescape(fallback), arguments);
+            if (depth >= MAX_DEFAULT_DEPTH) {
+                throw new Failure("nests placeholder defaults more than " + MAX_DEFAULT_DEPTH + " deep");
+            }
+            value = literal(unescape(fallback), arguments, depth + 1);
         } else {
             throw new Failure("needs the template argument ${" + name + "}, and nothing gives it one");
         }
@@ -436,11 +467,11 @@ final class CraftEngineTemplates {
      * {@code false}, a quoted string, or otherwise the text as written, any
      * placeholders inside it filled.
      */
-    private static Object literal(String text, Map<String, Supplier<Object>> arguments) {
+    private static Object literal(String text, Map<String, Supplier<Object>> arguments, int depth) {
         String trimmed = text.trim();
         if (trimmed.length() >= 2 && (trimmed.startsWith("\"") && trimmed.endsWith("\"")
                 || trimmed.startsWith("'") && trimmed.endsWith("'"))) {
-            return substitute(trimmed.substring(1, trimmed.length() - 1), arguments);
+            return substitute(trimmed.substring(1, trimmed.length() - 1), arguments, depth);
         }
         if (trimmed.equals("true") || trimmed.equals("false")) return Boolean.parseBoolean(trimmed);
         if (trimmed.equals("null")) return null;
@@ -452,13 +483,35 @@ final class CraftEngineTemplates {
         } catch (NumberFormatException ignored) {
             // Falls through to the text.
         }
-        return substitute(trimmed, arguments);
+        return substitute(trimmed, arguments, depth);
     }
 
-    /** {@code + - * / %}, unary minus and parentheses over numbers. Nothing else. */
+    /**
+     * {@code + - * / %}, unary minus and parentheses over numbers. Nothing else.
+     *
+     * <p>Expressions come from imported packs, so the input is bounded here
+     * rather than trusted: parentheses nest at most {@link #MAX_DEPTH} deep
+     * (each level is a few frames of this recursive descent, and thousands of
+     * them ended in a {@code StackOverflowError} that no caller catches), a
+     * run of unary minuses is read in a loop, and a division by zero or a
+     * result that is not a finite number is refused rather than handed on
+     * to the pack as {@code Infinity} or {@code NaN}. There is no {@code ^},
+     * so no exponent can blow up. Everything else is one pass over the text.
+     */
     private static final class Arithmetic {
+        /** How deep parentheses may nest. */
+        static final int MAX_DEPTH = 256;
+
+        /** Why an expression was refused, in words that finish "an expression argument that ...". */
+        static final class Rejected extends IllegalArgumentException {
+            Rejected(String reason) {
+                super(reason);
+            }
+        }
+
         private final String text;
         private int at;
+        private int depth;
 
         Arithmetic(String text) {
             this.text = text.replace(" ", "");
@@ -467,6 +520,7 @@ final class CraftEngineTemplates {
         double evaluate() {
             double value = sum();
             if (at != text.length()) throw new IllegalArgumentException(text);
+            if (!Double.isFinite(value)) throw new Rejected("does not come to a finite number");
             return value;
         }
 
@@ -485,25 +539,43 @@ final class CraftEngineTemplates {
             while (at < text.length() && "*/%".indexOf(text.charAt(at)) >= 0) {
                 char op = text.charAt(at++);
                 double right = unary();
+                if (op != '*' && right == 0) throw new Rejected("divides by zero");
                 value = op == '*' ? value * right : op == '/' ? value / right : value % right;
             }
             return value;
         }
 
         private double unary() {
-            if (at < text.length() && text.charAt(at) == '-') {
+            boolean negative = false;
+            while (at < text.length() && text.charAt(at) == '-') {
                 at++;
-                return -unary();
+                negative = !negative;
             }
+            double value;
             if (at < text.length() && text.charAt(at) == '(') {
                 at++;
-                double value = sum();
+                if (++depth > MAX_DEPTH) {
+                    throw new Rejected("nests parentheses more than " + MAX_DEPTH + " deep");
+                }
+                value = sum();
                 if (at >= text.length() || text.charAt(at++) != ')') throw new IllegalArgumentException(text);
-                return value;
+                depth--;
+            } else {
+                value = number();
             }
+            return negative ? -value : value;
+        }
+
+        private double number() {
             int start = at;
-            while (at < text.length() && (Character.isDigit(text.charAt(at)) || text.charAt(at) == '.')) at++;
-            if (start == at) throw new IllegalArgumentException(text);
+            int points = 0;
+            while (at < text.length()) {
+                char c = text.charAt(at);
+                if (c == '.') points++;
+                else if (c < '0' || c > '9') break;
+                at++;
+            }
+            if (start == at || points > 1 || at - start == points) throw new IllegalArgumentException(text);
             return Double.parseDouble(text.substring(start, at));
         }
     }

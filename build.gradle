@@ -158,6 +158,12 @@ tasks.withType(JavaCompile).configureEach {
 
 test {
     useJUnitPlatform()
+    // The seeded property and fuzz tests read their case count from this;
+    // ./gradlew test -Drpengine.propertyCases=200000 runs them longer.
+    def propertyCases = System.getProperty('rpengine.propertyCases')
+    if (propertyCases != null) {
+        systemProperty 'rpengine.propertyCases', propertyCases
+    }
 }
 
 processResources {
